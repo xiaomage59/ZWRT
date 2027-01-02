@@ -1,248 +1,49 @@
-name: Build ZWRT SK-D847N (AP minimal)
-
-on:
-  workflow_dispatch:
-    inputs:
-      source_ref:
-        description: "ZWRT 源码分支/提交（fxfall/ZWRT）"
-        type: string
-        required: true
-        default: "master"
-
-permissions:
-  contents: write
-
-jobs:
-  build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 360
-    env:
-      ZWRT_DIR: zwrt
-      CCACHE_DIR: ${{ github.workspace }}/zwrt/.ccache
-      CCACHE_MAXSIZE: 2G
-
-    steps:
-      - name: Checkout (this repo)
-        uses: actions/checkout@v4
-
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
-          df -h /
-
-      - name: Install build dependencies
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
-            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk \
-            gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man \
-            intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev \
-            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
-            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz \
-            msmtp ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip \
-            python3-ply python3-docutils python3-pyelftools qemu-utils re2c rsync scons \
-            squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto \
-            xxd zlib1g-dev zstd
-
-      - name: Clone ZWRT source
-        id: src
-        run: |
-          git clone --depth=1 -b "${{ inputs.source_ref }}" https://github.com/fxfall/ZWRT.git "$ZWRT_DIR"
-          echo "sha=$(git -C "$ZWRT_DIR" rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
-
-      - name: Slim device profile (AP-only, no PON/USB, keep WiFi + zmesh)
-        run: |
-          MK="$ZWRT_DIR/target/linux/zte/image/boards/community/skyworth_sk-d847n.mk"
-          sed -i 's/^[[:space:]]*$(ZTE_WIFI_MESH_PACKAGES)[[:space:]]*\\\?$/\tluci-app-zmesh \\/' "$MK"
-          sed -i '/kmod-usb/d;/usbutils/d;/block-mount/d' "$MK"
-          echo "===== patched profile ====="
-          cat "$MK"
-
-          for f in "$ZWRT_DIR"/target/linux/zte/image/*.mk "$ZWRT_DIR"/target/linux/zte/image/boards/*.mk; do
-            [ -f "$f" ] || continue
-            sed -i '/zte-pon/d;/kmod-.*pon/d;/kmod-usb/d;/usb3/d;/usb2/d;/usb-storage/d' "$f" || true
-          done
-
-      - name: Inject AP static/fallback-DHCP config
-        run: |
-          mkdir -p "$ZWRT_DIR/files/etc/uci-defaults" \
-                   "$ZWRT_DIR/files/etc/init.d" \
-                   "$ZWRT_DIR/files/usr/lib"
-
-          cat > "$ZWRT_DIR/files/etc/uci-defaults/99-ap-lan-static" <<'SH'
-          #!/bin/sh
-          uci -q batch <<'EOF'
-          set network.lan.proto='static'
-          set network.lan.ipaddr='192.168.2.20'
-          set network.lan.netmask='255.255.255.0'
-          set network.lan.gateway='192.168.2.1'
-          del network.lan.ip6assign
-          delete network.wan
-          delete network.wan6
-          commit network
-          EOF
-
-          if [ -e /etc/config/dhcp ]; then
-            uci -q batch <<'EOF'
-          set dhcp.lan.ignore='1'
-          delete dhcp.lan.dhcpv6
-          delete dhcp.lan.ra
-          commit dhcp
-          EOF
-            /etc/init.d/dnsmasq disable 2>/dev/null || true
-            /etc/init.d/odhcpd disable 2>/dev/null || true
-          fi
-
-          exit 0
-          SH
-          chmod +x "$ZWRT_DIR/files/etc/uci-defaults/99-ap-lan-static"
-
-          cat > "$ZWRT_DIR/files/usr/lib/ap-dhcp-fallback.script" <<'SH'
-          #!/bin/sh
-          [ -z "$1" ] && echo "Error: should be called from udhcpc" && exit 1
-
-          STATIC_IP="192.168.2.20"
-          RESOLV_CONF="/tmp/resolv.conf.d/resolv.conf.auto"
-
-          apply_static() {
-            ip addr flush dev "$interface" 2>/dev/null
-            ip addr add "${STATIC_IP}/24" dev "$interface"
-            ip route replace default via 192.168.2.1 dev "$interface" 2>/dev/null || ip route del default 2>/dev/null
-          }
-
-          case "$1" in
-            deconfig)
-              apply_static
-              ;;
-            bound|renew)
-              ip addr flush dev "$interface" 2>/dev/null
-              ip addr add "${ip}/${mask:-24}" dev "$interface"
-              if [ -n "$router" ]; then
-                gw="$(echo "$router" | awk '{print $1}')"
-                ip route replace default via "$gw" dev "$interface"
-              fi
-              if [ -n "$dns" ]; then
-                mkdir -p "$(dirname "$RESOLV_CONF")"
-                : > "$RESOLV_CONF"
-                for ns in $dns; do
-                  echo "nameserver $ns" >> "$RESOLV_CONF"
-                done
-              fi
-              ;;
-          esac
-          exit 0
-          SH
-          chmod +x "$ZWRT_DIR/files/usr/lib/ap-dhcp-fallback.script"
-
-          cat > "$ZWRT_DIR/files/etc/init.d/ap-dhcp-fallback" <<'SH'
-          #!/bin/sh /etc/rc.common
-
-          START=99
-          USE_PROCD=1
-
-          start_service() {
-            procd_open_instance
-            procd_set_param command /bin/sh -c '
-              STATIC_IP="192.168.2.20"
-              IFACE="br-lan"
-              ip addr show dev "$IFACE" | grep -q "$STATIC_IP" || ip addr add "${STATIC_IP}/24" dev "$IFACE" 2>/dev/null
-              ip link set "$IFACE" up 2>/dev/null
-              while true; do
-                /sbin/udhcpc -f -i "$IFACE" -s /usr/lib/ap-dhcp-fallback.script -t 5 -T 3 -A 2 >/tmp/ap-dhcp-fallback.log 2>&1
-                sleep 10
-              done
-            '
-            procd_set_param respawn 3600 5 0
-            procd_set_param stdout 0
-            procd_set_param stderr 0
-            procd_close_instance
-          }
-
-          stop_service() {
-            killall udhcpc 2>/dev/null
-          }
-          SH
-          chmod +x "$ZWRT_DIR/files/etc/init.d/ap-dhcp-fallback"
-
-          cat > "$ZWRT_DIR/files/etc/uci-defaults/98-ap-dhcp-fallback-enable" <<'SH'
-          #!/bin/sh
-          /etc/init.d/ap-dhcp-fallback enable 2>/dev/null || true
-          exit 0
-          SH
-          chmod +x "$ZWRT_DIR/files/etc/uci-defaults/98-ap-dhcp-fallback-enable"
-
-      - name: Update & install feeds
+- name: Write minimal config (SK-D847N AP, zmesh only)
         working-directory: zwrt
         run: |
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
+          rm -f .config tmp/.config-* 2>/dev/null || true
 
-      - name: Write minimal config (SK-D847N AP, zmesh only)
-        working-directory: zwrt
-        run: |
-          rm -f .config
+          # 第一步：只选目标机型 + 必需包，先生成基础 config
           cat > .config <<'EOF'
           CONFIG_TARGET_zte=y
           CONFIG_TARGET_zte_zx279133=y
           CONFIG_TARGET_zte_zx279133_DEVICE_skyworth_sk-d847n=y
-
           CONFIG_PACKAGE_luci=y
-          # CONFIG_PACKAGE_luci-ssl is not set
           CONFIG_PACKAGE_luci-app-zmesh=y
+          EOF
+          make defconfig
 
+          # 第二步：在基础 config 上做包级精简（不碰 CONFIG_IPV6/CONFIG_KERNEL_IPV6 等内核总开关）
+          cat >> .config <<'EOF'
+          # CONFIG_PACKAGE_luci-ssl is not set
           # CONFIG_PACKAGE_zte-pon-tools is not set
-          # CONFIG_PACKAGE_kmod-zte-pon is not set
 
           # CONFIG_PACKAGE_kmod-usb-core is not set
           # CONFIG_PACKAGE_kmod-usb-ohci is not set
           # CONFIG_PACKAGE_kmod-usb-uhci is not set
-          # CONFIG_PACKAGE_kmod-usb-ehci is not set
-          # CONFIG_PACKAGE_kmod-usb-xhci-hcd is not set
           # CONFIG_PACKAGE_kmod-usb2 is not set
           # CONFIG_PACKAGE_kmod-usb3 is not set
           # CONFIG_PACKAGE_kmod-usb-storage is not set
           # CONFIG_PACKAGE_kmod-usb-storage-uas is not set
-          # CONFIG_PACKAGE_kmod-usb-net is not set
-          # CONFIG_PACKAGE_kmod-usb-net-rndis is not set
-          # CONFIG_PACKAGE_kmod-usb-serial is not set
           # CONFIG_PACKAGE_block-mount is not set
           # CONFIG_PACKAGE_usbutils is not set
-          # CONFIG_PACKAGE_luci-app-diskman is not set
 
-          # CONFIG_PACKAGE_firewall is not set
           # CONFIG_PACKAGE_firewall4 is not set
-          # CONFIG_PACKAGE_nftables is not set
-          # CONFIG_PACKAGE_kmod-nft-core is not set
-          # CONFIG_PACKAGE_kmod-nft-nat is not set
-          # CONFIG_PACKAGE_kmod-nft-offload is not set
           # CONFIG_PACKAGE_iptables-nft is not set
-          # CONFIG_PACKAGE_iptables-legacy is not set
-          # CONFIG_PACKAGE_ip6tables is not set
+          # CONFIG_PACKAGE_nftables-json is not set
           # CONFIG_PACKAGE_luci-app-firewall is not set
 
           # CONFIG_PACKAGE_dnsmasq is not set
           # CONFIG_PACKAGE_dnsmasq-full is not set
-          # CONFIG_PACKAGE_odhcpd is not set
           # CONFIG_PACKAGE_odhcpd-ipv6only is not set
-          # CONFIG_PACKAGE_odhcp6c is not set
           # CONFIG_PACKAGE_luci-proto-ipv6 is not set
 
-          # CONFIG_IPV6 is not set
-          # CONFIG_KERNEL_IPV6 is not set
           # CONFIG_PACKAGE_ppp is not set
           # CONFIG_PACKAGE_ppp-mod-pppoe is not set
-          # CONFIG_PACKAGE_kmod-pppoe is not set
-          # CONFIG_PACKAGE_kmod-ppp is not set
 
           # CONFIG_PACKAGE_kmod-wireguard is not set
           # CONFIG_PACKAGE_wireguard-tools is not set
           # CONFIG_PACKAGE_luci-proto-wireguard is not set
-          # CONFIG_PACKAGE_luci-app-wireguard is not set
-          # CONFIG_PACKAGE_kmod-amneziawg is not set
-          # CONFIG_PACKAGE_amneziawg-tools is not set
 
           # CONFIG_PACKAGE_luci-app-upnp is not set
           # CONFIG_PACKAGE_luci-app-ddns is not set
@@ -250,54 +51,35 @@ jobs:
           # CONFIG_PACKAGE_luci-app-ssr-plus is not set
           # CONFIG_PACKAGE_luci-app-openclash is not set
           # CONFIG_PACKAGE_luci-app-passwall is not set
-          # CONFIG_PACKAGE_luci-app-adguardhome is not set
           # CONFIG_PACKAGE_luci-app-turboacc is not set
           # CONFIG_PACKAGE_luci-app-ksmbd is not set
           # CONFIG_PACKAGE_luci-app-samba4 is not set
-          # CONFIG_PACKAGE_luci-app-vlmcsd is not set
           # CONFIG_PACKAGE_luci-app-zerotier is not set
           # CONFIG_PACKAGE_luci-app-ttyd is not set
           # CONFIG_PACKAGE_luci-app-nlbwmon is not set
-          # CONFIG_PACKAGE_luci-app-arpbind is not set
-          # CONFIG_PACKAGE_luci-app-autoreboot is not set
-          # CONFIG_PACKAGE_luci-app-filetransfer is not set
-          # CONFIG_PACKAGE_luci-app-vsftpd is not set
+          # CONFIG_PACKAGE_luci-app-vlmcsd is not set
+          # CONFIG_PACKAGE_luci-app-adguardhome is not set
+          # CONFIG_PACKAGE_luci-app-smartdns is not set
           # CONFIG_PACKAGE_luci-app-mwan3 is not set
           # CONFIG_PACKAGE_luci-app-sqm is not set
-          # CONFIG_PACKAGE_luci-app-smartdns is not set
-          # CONFIG_PACKAGE_tailscale is not set
           EOF
 
           make defconfig
 
-      - name: Download sources
-        working-directory: zwrt
-        run: |
-          make download -j$(nproc) || make download -j1 V=s
-          find dl -size -1024c -exec rm -f {} \;
+          for p in CONFIG_TARGET_zte_zx279133_DEVICE_skyworth_sk-d847n CONFIG_PACKAGE_luci-app-zmesh; do
+            if grep -q "^${p}=y" .config; then
+              echo "OK: $p"
+            else
+              echo "::error::缺少 $p（包名可能不匹配，请检查源码中的实际包名）"
+              grep "zmesh" .config || true
+              exit 1
+            fi
+          done
 
-      - name: Build
-        working-directory: zwrt
-        run: |
-          make -j$(nproc) || make -j1 V=s
-
-      - name: Collect artifacts
-        working-directory: zwrt
-        run: |
-          mkdir -p ../out
-          find bin/targets -type f \( -name '*sk-d847n*sysupgrade*.bin' -o -name '*sk-d847n*initramfs*.itb' -o -name '*sk-d847n*.manifest' -o -name 'sha256sums' -o -name 'config.buildinfo' \) -exec cp -v {} ../out/ \;
-          if [ -z "$(ls -A ../out 2>/dev/null)" ]; then
-            find bin/targets -type f -exec cp -v {} ../out/ \;
+          BAD='CONFIG_PACKAGE_(kmod-usb-core|kmod-usb2|kmod-usb3|zte-pon-tools|dnsmasq|firewall4|wireguard-tools|ppp|odhcpd-ipv6only)=y'
+          if grep -E "^${BAD}" .config; then
+            echo "::warning::检测到不希望出现的包仍被选中（可能被依赖强制拉入）"
+            grep -E "^${BAD}" .config || true
+          else
+            echo "OK: 未发现 USB/PON/DNSMASQ/Firewall/WireGuard/PPP/odhcpd"
           fi
-          echo "===== artifacts ====="
-          ls -lh ../out/
-          echo "===== manifest (检查 zmesh/usb/pon/dns/dhcp/firewall/wireguard/ppp) ====="
-          grep -E 'zmesh|usb|pon|dnsmasq|odhcp|firewall|nftables|wireguard|ppp' ../out/*.manifest || true
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: zwrt-sk-d847n-ap-minimal-${{ steps.src.outputs.sha }}
-          path: out/*
-          if-no-files-found: error
-          retention-days: 14
