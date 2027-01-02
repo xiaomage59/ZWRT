@@ -54,10 +54,11 @@ jobs:
       - name: Slim device profile (AP-only, no PON/USB, keep WiFi + zmesh)
         run: |
           MK="$ZWRT_DIR/target/linux/zte/image/boards/community/skyworth_sk-d847n.mk"
-          sed -i 's/^[[:space:]]*$(ZTE_WIFI_MESH_PACKAGES)[[:space:]]*\\\?$/\tluci-app-zmesh \\/' "$MK"
+          # 注意：原行是 DEVICE_PACKAGES 的最后一项，替换时不能加行尾反斜杠，
+          # 否则会把下一行 SUPPORTED_DEVICES := skyworth,sk-d847n 续接到包列表里，
+          # 导致 target-metadata.pl 生成 DEFAULT_skyworth,sk-d847n 这种非法 Kconfig 符号。
+          sed -i 's/$(ZTE_WIFI_MESH_PACKAGES)/luci-app-zmesh/' "$MK"
           sed -i '/kmod-usb/d;/usbutils/d;/block-mount/d' "$MK"
-          # 避免逗号进入 Kconfig 符号名（defconfig 会报 invalid statement）
-          sed -i 's/SUPPORTED_DEVICES := skyworth,sk-d847n/SUPPORTED_DEVICES := skyworth sk-d847n/' "$MK"
           echo "===== patched profile ====="
           cat "$MK"
 
