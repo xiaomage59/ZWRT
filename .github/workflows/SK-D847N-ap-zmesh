@@ -1,0 +1,194 @@
+name: Build ZWRT SK-D847N (AP minimal)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "ZWRT 源码分支/提交（fxfall/ZWRT）"
+        type: string
+        required: true
+        default: "master"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      ZWRT_DIR: zwrt
+      CCACHE_DIR: ${{ github.workspace }}/zwrt/.ccache
+      CCACHE_MAXSIZE: 2G
+
+    steps:
+      - name: Checkout (this repo)
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h /
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk \
+            gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man \
+            intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz \
+            msmtp ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip \
+            python3-ply python3-docutils python3-pyelftools qemu-utils re2c rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto \
+            xxd zlib1g-dev zstd
+
+      - name: Clone ZWRT source
+        id: src
+        run: |
+          git clone --depth=1 -b "${{ inputs.source_ref }}" https://github.com/fxfall/ZWRT.git "$ZWRT_DIR"
+          echo "sha=$(git -C "$ZWRT_DIR" rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Slim device profile (AP-only, no PON/USB, keep WiFi + zmesh)
+        run: |
+          # 1) 机型 profile：去掉默认的 prplmesh，换成 zmesh（LuCI 插件）
+          MK="$ZWRT_DIR/target/linux/zte/image/boards/community/skyworth_sk-d847n.mk"
+          sed -i 's/^[[:space:]]*$(ZTE_WIFI_MESH_PACKAGES)[[:space:]]*\\\?$/\tluci-app-zmesh \\/' "$MK"
+          # 去掉 USB 相关诊断/非必要包（如果 profile 里有）
+          sed -i '/kmod-usb/d;/usbutils/d;/block-mount/d' "$MK"
+          echo "===== patched profile ====="
+          cat "$MK"
+
+          # 2) 精简 common 打包项里 USB/PON 相关包（保守删除，按名称匹配）
+          for f in "$ZWRT_DIR"/target/linux/zte/image/*.mk "$ZWRT_DIR"/target/linux/zte/image/boards/*.mk; do
+            [ -f "$f" ] || continue
+            sed -i '/zte-pon/d;/kmod-.*pon/d;/kmod-usb/d;/usb3/d;/usb2/d;/usb-storage/d' "$f" || true
+          done
+
+      - name: Update & install feeds
+        working-directory: zwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Write minimal config (SK-D847N AP, zmesh only)
+        working-directory: zwrt
+        run: |
+          rm -f .config
+          cat >> .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_skyworth_sk-d847n=y
+
+          # --- LuCI (只保留最基本界面 + zmesh) ---
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-ssl=n
+          CONFIG_PACKAGE_luci-app-zmesh=y
+
+          # --- WiFi (SK-D847N MT7916) 由机型 profile 自带，保持 wpad 即可 ---
+          # （不要额外加别的 WiFi 插件）
+
+          # --- 不要 PON ---
+          # CONFIG_PACKAGE_zte-pon-tools is not set
+          # CONFIG_PACKAGE_kmod-zte-pon is not set
+
+          # --- 不要 USB ---
+          # CONFIG_PACKAGE_kmod-usb-core is not set
+          # CONFIG_PACKAGE_kmod-usb-ohci is not set
+          # CONFIG_PACKAGE_kmod-usb2 is not set
+          # CONFIG_PACKAGE_kmod-usb3 is not set
+          # CONFIG_PACKAGE_kmod-usb-storage is not set
+          # CONFIG_PACKAGE_kmod-usb-storage-uas is not set
+          # CONFIG_PACKAGE_block-mount is not set
+          # CONFIG_PACKAGE_usbutils is not set
+          # CONFIG_PACKAGE_luci-app-diskman is not set
+
+          # --- 精简：去掉常见多余插件/功能 ---
+          # CONFIG_PACKAGE_luci-app-upnp is not set
+          # CONFIG_PACKAGE_luci-app-ddns is not set
+          # CONFIG_PACKAGE_luci-app-wol is not set
+          # CONFIG_PACKAGE_luci-app-ssr-plus is not set
+          # CONFIG_PACKAGE_luci-app-openclash is not set
+          # CONFIG_PACKAGE_luci-app-passwall is not set
+          # CONFIG_PACKAGE_luci-app-adguardhome is not set
+          # CONFIG_PACKAGE_luci-app-turboacc is not set
+          # CONFIG_PACKAGE_luci-app-ksmbd is not set
+          # CONFIG_PACKAGE_luci-app-samba4 is not set
+          # CONFIG_PACKAGE_luci-app-vlmcsd is not set
+          # CONFIG_PACKAGE_luci-app-zerotier is not set
+          # CONFIG_PACKAGE_luci-app-ttyd is not set
+          # CONFIG_PACKAGE_luci-app-nlbwmon is not set
+          # CONFIG_PACKAGE_luci-app-arpbind is not set
+          # CONFIG_PACKAGE_luci-app-autoreboot is not set
+          # CONFIG_PACKAGE_luci-app-filetransfer is not set
+          # CONFIG_PACKAGE_luci-app-vsftpd is not set
+          # CONFIG_PACKAGE_ppp is not set
+          # CONFIG_PACKAGE_ppp-mod-pppoe is not set
+          # CONFIG_PACKAGE_kmod-pppoe is not set
+          # CONFIG_IPV6 is not set
+          # CONFIG_KERNEL_IPV6 is not set
+          # CONFIG_PACKAGE_ip6tables is not set
+          # CONFIG_PACKAGE_odhcp6c is not set
+          # CONFIG_PACKAGE_odhcpd-ipv6only is not set
+          # CONFIG_PACKAGE_luci-proto-ipv6 is not set
+          EOF
+
+          make defconfig
+
+          # 确认关键项没被 defconfig 吃掉
+          for p in CONFIG_TARGET_zte_zx279133_DEVICE_skyworth_sk-d847n CONFIG_PACKAGE_luci-app-zmesh; do
+            if grep -q "^${p}=y" .config; then
+              echo "OK: $p"
+            else
+              echo "::error::缺少 $p（包名可能不匹配，请检查源码中的实际包名）"
+              echo "---- 相关项 ----"
+              grep "zmesh" .config || true
+              exit 1
+            fi
+          done
+
+          # 确认 USB/PON 没被选中
+          if grep -E '^CONFIG_PACKAGE_(kmod-usb-core|kmod-usb2|kmod-usb3|zte-pon-tools)=y' .config; then
+            echo "::warning::检测到 USB/PON 包仍被选中（可能被机型依赖强制拉入），请检查上面的匹配"
+          else
+            echo "OK: 未发现 USB/PON 包"
+          fi
+
+      - name: Download sources
+        working-directory: zwrt
+        run: |
+          make download -j$(nproc) || make download -j1 V=s
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: Build
+        working-directory: zwrt
+        run: |
+          echo "BUILD_START=$(date +%s)" >> $GITHUB_ENV
+          make -j$(nproc) || make -j1 V=s
+          echo "BUILD_END=$(date +%s)" >> $GITHUB_ENV
+
+      - name: Collect artifacts
+        working-directory: zwrt
+        run: |
+          mkdir -p ../out
+          find bin/targets -type f \( -name '*sk-d847n*sysupgrade*.bin' -o -name '*sk-d847n*initramfs*.itb' -o -name '*sk-d847n*.manifest' -o -name 'sha256sums' -o -name 'config.buildinfo' \) -exec cp -v {} ../out/ \;
+          # 如果上面没匹配到（命名不同），兜底拷贝目标目录产物
+          if [ -z "$(ls -A ../out 2>/dev/null)" ]; then
+            find bin/targets -type f -exec cp -v {} ../out/ \;
+          fi
+          echo "===== artifacts ====="
+          ls -lh ../out/
+          echo "===== manifest (确认 zmesh 在、无 USB/PON) ====="
+          grep -E 'zmesh|usb|pon|ppp|ipv6' ../out/*.manifest || true
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-sk-d847n-ap-minimal-${{ steps.src.outputs.sha }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 14
