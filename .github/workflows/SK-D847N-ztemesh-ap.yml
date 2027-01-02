@@ -1,0 +1,392 @@
+name: Build ZWRT SK-D847N (AP minimal zte-mesh)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "ZWRT source ref (fxfall/ZWRT branch or commit)"
+        type: string
+        required: true
+        default: "master"
+      zte_mesh_ref:
+        description: "cnleen9/luci-app-zte-mesh release tag (contains zte-mesh)"
+        type: string
+        required: true
+        default: "v0.1.0-r29"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      ZWRT_DIR: zwrt
+
+    steps:
+      - name: Checkout (this repo)
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h /
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk \
+            gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man \
+            intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz \
+            msmtp ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip \
+            python3-ply python3-docutils python3-pyelftools qemu-utils re2c rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto \
+            xxd zlib1g-dev zstd
+
+      - name: Clone ZWRT source
+        id: src
+        run: |
+          git clone --depth=1 https://github.com/fxfall/ZWRT.git "$ZWRT_DIR"
+          git -C "$ZWRT_DIR" checkout "${{ inputs.source_ref }}" || {
+            git -C "$ZWRT_DIR" fetch --depth=1 origin "${{ inputs.source_ref }}"
+            git -C "$ZWRT_DIR" checkout FETCH_HEAD
+          }
+          echo "sha=$(git -C "$ZWRT_DIR" rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Clone zte-mesh release as local feed
+        run: |
+          # v0.1.0-r29 源码包含 openwrt/zte-mesh、openwrt/luci-app-zte-mesh 与
+          # 厂商 runtime tarball；按本仓库 tag 编译，版本与 release apk 一致。
+          git clone --depth=1 --branch "${{ inputs.zte_mesh_ref }}" \
+            https://github.com/cnleen9/luci-app-zte-mesh.git zte-mesh-src
+          echo "zte-mesh ref: $(git -C zte-mesh-src describe --tags --always)"
+          echo "src-link zte_mesh $GITHUB_WORKSPACE/zte-mesh-src/openwrt" >> "$ZWRT_DIR/feeds.conf.default"
+          cat "$ZWRT_DIR/feeds.conf.default"
+
+      - name: Replace device profile with AP-only package list
+        run: |
+          # 上游 $(Device/zte-xgpon-onu-zxboot-ubi) 会把 ZTE_ONU_COMMON_PACKAGES 赋给
+          # DEVICE_PACKAGES，其中包含 PON / USB / dnsmasq-full / firewall4 / ppp / odhcpd 等。
+          # 这里用 ':=' 完全覆盖（不是 +=），只保留 Wi-Fi 与 NAND sysupgrade 必需工具；
+          # zte-mesh / luci-app-zte-mesh 来自本地 feed，由 .config 选中并自动拉入
+          # ip-full、kmod-veth、kmod-sched-core、luci-base 依赖。
+          # 注意最后一项不要带行尾反斜杠，否则会续接到 SUPPORTED_DEVICES 行，
+          # 导致 target-metadata.pl 生成非法 Kconfig 符号。
+          MK="$ZWRT_DIR/target/linux/zte/image/boards/community/skyworth_sk-d847n.mk"
+          cat > "$MK" <<'EOF'
+          # SPDX-License-Identifier: GPL-2.0-only
+          #
+          # Skyworth SK-D847N (ZX279133, vid=2/TDY09) - AP only build.
+          define Device/skyworth_sk-d847n
+            $(Device/zte-xgpon-onu-zxboot-ubi)
+            DEVICE_VENDOR := Skyworth
+            DEVICE_MODEL := SK-D847N
+            DEVICE_DTS := zx279133-skyworth-sk-d847n
+            DEVICE_DTS_CONFIG := conf@133
+            DEVICE_PACKAGES := \
+            	kmod-mt7915e \
+            	kmod-mt7916-firmware \
+            	kmod-zte-nnp-wed \
+            	zte-nnp-wed-diag \
+            	wpad-openssl \
+            	zte-wlan-caldata \
+            	ubi-utils \
+            	nand-utils
+            SUPPORTED_DEVICES := skyworth,sk-d847n
+          endef
+          TARGET_DEVICES += skyworth_sk-d847n
+          EOF
+          echo "===== final profile ====="
+          cat "$MK"
+
+      - name: Inject AP static/fallback-DHCP logic
+        run: |
+          mkdir -p "$ZWRT_DIR/files/etc/uci-defaults" \
+                   "$ZWRT_DIR/files/etc/init.d" \
+                   "$ZWRT_DIR/files/usr/lib"
+
+          # netifd 只建桥、不配 IP（proto none）；IP 完全由 ap-dhcp-fallback 管理，
+          # 避免 netifd 与 udhcpc 互相覆盖地址。
+          cat > "$ZWRT_DIR/files/etc/uci-defaults/99-ap-lan-none" <<'SH'
+          #!/bin/sh
+          uci -q batch <<'EOF'
+          set network.lan.proto='none'
+          del network.lan.ipaddr
+          del network.lan.netmask
+          del network.lan.gateway
+          del network.lan.ip6assign
+          delete network.wan
+          delete network.wan6
+          commit network
+          EOF
+          exit 0
+          SH
+          chmod +x "$ZWRT_DIR/files/etc/uci-defaults/99-ap-lan-none"
+
+          cat > "$ZWRT_DIR/files/usr/lib/ap-dhcp-fallback.script" <<'SH'
+          #!/bin/sh
+          [ -z "$1" ] && echo "Error: should be called from udhcpc" && exit 1
+
+          STATIC_IP="192.168.2.20"
+          STATIC_GW="192.168.2.1"
+          RESOLV_CONF="/tmp/resolv.conf.d/resolv.conf.auto"
+
+          apply_static() {
+            ip addr flush dev "$interface" 2>/dev/null
+            ip addr add "${STATIC_IP}/24" dev "$interface"
+            ip route replace default via "$STATIC_GW" dev "$interface" 2>/dev/null || ip route del default 2>/dev/null
+          }
+
+          case "$1" in
+            deconfig|timeout|fail)
+              apply_static
+              ;;
+            bound|renew)
+              ip addr flush dev "$interface" 2>/dev/null
+              ip addr add "${ip}/${mask:-24}" dev "$interface"
+              if [ -n "$router" ]; then
+                gw="$(echo "$router" | awk '{print $1}')"
+                ip route replace default via "$gw" dev "$interface"
+              fi
+              mkdir -p "$(dirname "$RESOLV_CONF")"
+              : > "$RESOLV_CONF"
+              for ns in $dns; do
+                echo "nameserver $ns" >> "$RESOLV_CONF"
+              done
+              ;;
+          esac
+          exit 0
+          SH
+          chmod +x "$ZWRT_DIR/files/usr/lib/ap-dhcp-fallback.script"
+
+          cat > "$ZWRT_DIR/files/etc/init.d/ap-dhcp-fallback" <<'SH'
+          #!/bin/sh /etc/rc.common
+
+          START=99
+          USE_PROCD=1
+
+          start_service() {
+            procd_open_instance
+            procd_set_param command /bin/sh -c '
+              IFACE="br-lan"
+              i=0
+              while [ ! -d "/sys/class/net/$IFACE" ] && [ $i -lt 30 ]; do
+                sleep 1
+                i=$((i + 1))
+              done
+              ip link set "$IFACE" up 2>/dev/null
+              ip addr add "192.168.2.20/24" dev "$IFACE" 2>/dev/null
+              ip route replace default via 192.168.2.1 dev "$IFACE" 2>/dev/null
+              while true; do
+                /sbin/udhcpc -f -i "$IFACE" -s /usr/lib/ap-dhcp-fallback.script -t 5 -T 3 -A 5 >/tmp/ap-dhcp-fallback.log 2>&1
+                sleep 10
+              done
+            '
+            procd_set_param respawn 3600 5 0
+            procd_set_param stdout 0
+            procd_set_param stderr 0
+            procd_close_instance
+          }
+
+          stop_service() {
+            killall udhcpc 2>/dev/null
+          }
+          SH
+          chmod +x "$ZWRT_DIR/files/etc/init.d/ap-dhcp-fallback"
+
+          cat > "$ZWRT_DIR/files/etc/uci-defaults/98-ap-dhcp-fallback-enable" <<'SH'
+          #!/bin/sh
+          /etc/init.d/ap-dhcp-fallback enable 2>/dev/null || true
+          exit 0
+          SH
+          chmod +x "$ZWRT_DIR/files/etc/uci-defaults/98-ap-dhcp-fallback-enable"
+
+      - name: Update & install feeds
+        working-directory: zwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          ./scripts/feeds install -a -p zte_mesh
+          echo "===== zte-mesh feed packages ====="
+          grep -E '^Package: (zte-mesh|luci-(app|i18n)-zte-mesh)' feeds/zte_mesh.index || true
+
+      - name: Write minimal config (SK-D847N AP, zte-mesh only)
+        working-directory: zwrt
+        run: |
+          set +e
+          rm -f .config
+          rm -rf tmp
+
+          dump_defconfig_err() {
+            echo "===== defconfig failed: offending lines in tmp/.config-target.in ====="
+            grep -nE 'invalid statement|syntax error|unsupported character' tmp/.config-target.in 2>/dev/null | head -20
+            for ln in $(grep -nE 'invalid statement|syntax error|unsupported character' tmp/.config-target.in 2>/dev/null | head -5 | cut -d: -f1); do
+              echo "----- around line $ln -----"
+              sed -n "$((ln-4)),$((ln+4))p" tmp/.config-target.in 2>/dev/null
+            done
+            echo "===== end context ====="
+          }
+
+          # 第 1 步：目标机型 + LuCI + zte-mesh（基础 defconfig）
+          # zte-mesh 依赖 ip-full / kmod-veth / kmod-sched-core，由 make defconfig 自动拉入；
+          # zx279133 内核配置已含 CONFIG_COMPAT / CONFIG_SYSVIPC / CONFIG_SYSVIPC_COMPAT。
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_skyworth_sk-d847n=y
+          CONFIG_USE_APK=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_zte-mesh=y
+          CONFIG_PACKAGE_luci-app-zte-mesh=y
+          CONFIG_PACKAGE_luci-i18n-zte-mesh-zh-cn=y
+          EOF
+          if ! make defconfig; then
+            dump_defconfig_err
+            exit 1
+          fi
+
+          # 第 2 步：包级精简（不动内核总开关）
+          cat >> .config <<'EOF'
+          # CONFIG_PACKAGE_luci-ssl is not set
+          # CONFIG_PACKAGE_zte-pon-tools is not set
+          # CONFIG_PACKAGE_luci-app-zte-pon is not set
+          # CONFIG_PACKAGE_kmod-usb-core is not set
+          # CONFIG_PACKAGE_kmod-usb-ohci is not set
+          # CONFIG_PACKAGE_kmod-usb-uhci is not set
+          # CONFIG_PACKAGE_kmod-usb2 is not set
+          # CONFIG_PACKAGE_kmod-usb3 is not set
+          # CONFIG_PACKAGE_kmod-usb-storage is not set
+          # CONFIG_PACKAGE_kmod-usb-storage-uas is not set
+          # CONFIG_PACKAGE_kmod-usb-ledtrig-usbport is not set
+          # CONFIG_PACKAGE_block-mount is not set
+          # CONFIG_PACKAGE_usbutils is not set
+          # CONFIG_PACKAGE_firewall is not set
+          # CONFIG_PACKAGE_firewall4 is not set
+          # CONFIG_PACKAGE_iptables-nft is not set
+          # CONFIG_PACKAGE_nftables-json is not set
+          # CONFIG_PACKAGE_luci-app-firewall is not set
+          # CONFIG_PACKAGE_dnsmasq is not set
+          # CONFIG_PACKAGE_dnsmasq-full is not set
+          # CONFIG_PACKAGE_odhcpd is not set
+          # CONFIG_PACKAGE_odhcpd-ipv6only is not set
+          # CONFIG_PACKAGE_odhcp6c is not set
+          # CONFIG_PACKAGE_luci-proto-ipv6 is not set
+          # CONFIG_PACKAGE_ppp is not set
+          # CONFIG_PACKAGE_ppp-mod-pppoe is not set
+          # CONFIG_PACKAGE_kmod-pppoe is not set
+          # CONFIG_PACKAGE_kmod-wireguard is not set
+          # CONFIG_PACKAGE_wireguard-tools is not set
+          # CONFIG_PACKAGE_luci-proto-wireguard is not set
+          # CONFIG_PACKAGE_luci-app-upnp is not set
+          # CONFIG_PACKAGE_luci-app-ddns is not set
+          # CONFIG_PACKAGE_luci-app-wol is not set
+          # CONFIG_PACKAGE_luci-app-sqm is not set
+          # CONFIG_PACKAGE_luci-app-zte-sqm is not set
+          # CONFIG_PACKAGE_npu-qos is not set
+          # CONFIG_PACKAGE_luci-app-ssr-plus is not set
+          # CONFIG_PACKAGE_luci-app-openclash is not set
+          # CONFIG_PACKAGE_luci-app-passwall is not set
+          # CONFIG_PACKAGE_luci-app-turboacc is not set
+          # CONFIG_PACKAGE_luci-app-ksmbd is not set
+          # CONFIG_PACKAGE_luci-app-samba4 is not set
+          # CONFIG_PACKAGE_luci-app-zerotier is not set
+          # CONFIG_PACKAGE_luci-app-ttyd is not set
+          # CONFIG_PACKAGE_luci-app-nlbwmon is not set
+          # CONFIG_PACKAGE_luci-app-vlmcsd is not set
+          # CONFIG_PACKAGE_luci-app-adguardhome is not set
+          # CONFIG_PACKAGE_luci-app-smartdns is not set
+          # CONFIG_PACKAGE_luci-app-mwan3 is not set
+          EOF
+
+          if ! make defconfig; then
+            dump_defconfig_err
+            exit 1
+          fi
+
+          set -e
+
+          for p in \
+            CONFIG_TARGET_zte_zx279133_DEVICE_skyworth_sk-d847n \
+            CONFIG_USE_APK \
+            CONFIG_PACKAGE_zte-mesh \
+            CONFIG_PACKAGE_luci-app-zte-mesh \
+            CONFIG_PACKAGE_luci-i18n-zte-mesh-zh-cn \
+            CONFIG_PACKAGE_ip-full \
+            CONFIG_PACKAGE_kmod-veth \
+            CONFIG_PACKAGE_kmod-sched-core \
+            CONFIG_PACKAGE_luci-base; do
+            if grep -q "^${p}=y" .config; then
+              echo "OK: $p"
+            else
+              echo "::error::缺少 $p（请检查 zte-mesh feed 是否安装成功）"
+              grep -E 'zte.mesh|ip-full|kmod-veth|kmod-sched-core' .config || true
+              exit 1
+            fi
+          done
+
+          BAD='CONFIG_PACKAGE_(zmesh|luci-app-zmesh|kmod-usb-core|kmod-usb2|kmod-usb3|zte-pon-tools|dnsmasq|dnsmasq-full|firewall4|wireguard-tools|ppp|odhcpd-ipv6only)=y'
+          if grep -E "^${BAD}" .config; then
+            echo "::error::检测到不希望出现的包仍被选中（可能被依赖强制拉入）"
+            grep -E "^${BAD}" .config || true
+            exit 1
+          else
+            echo "OK: 未发现 zmesh/USB/PON/DNSMASQ/Firewall/WireGuard/PPP/odhcpd"
+          fi
+
+      - name: Download sources
+        working-directory: zwrt
+        run: |
+          make download -j$(nproc) || make download -j1 V=s
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: Build
+        working-directory: zwrt
+        env:
+          # 仅编译本机型 aarch64 的 ns-run / mesh-search（ZWRT 自带 aarch64-musl 工具链即可），
+          # 避免为 x86_64/armv7 额外安装交叉编译器；launcher-arches.sh 会校验 ELF 架构。
+          ZTE_MESH_ARCHES: aarch64
+          ZTE_MESH_REQUIRE_ARCHES: aarch64
+        run: |
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Collect artifacts
+        working-directory: zwrt
+        run: |
+          mkdir -p ../out
+          find bin/targets -type f \( -name '*sk-d847n*sysupgrade*.bin' -o -name '*sk-d847n*initramfs*.itb' -o -name '*sk-d847n*.manifest' -o -name 'sha256sums' -o -name 'config.buildinfo' \) -exec cp -v {} ../out/ \;
+          if [ -z "$(ls -A ../out 2>/dev/null)" ]; then
+            find bin/targets -type f -exec cp -v {} ../out/ \;
+          fi
+          echo "===== artifacts ====="
+          ls -lh ../out/
+          MANIFEST="$(find ../out -name '*.manifest' | head -n1)"
+          echo "===== manifest (check zte-mesh / zmesh / usb / pon / dns / dhcp / firewall / wireguard / ppp) ====="
+          cat "$MANIFEST"
+          for p in zte-mesh luci-app-zte-mesh luci-i18n-zte-mesh-zh-cn ip-full kmod-veth kmod-sched-core; do
+            if grep -q "^${p} - " "$MANIFEST"; then
+              echo "OK in manifest: $p"
+            else
+              echo "::error::manifest 缺少 $p"
+              exit 1
+            fi
+          done
+          if grep -E '(^|[^a-z])(zmesh|luci-app-zmesh|usb|pon|dnsmasq|odhcp|firewall|nftables|wireguard|ppp)' "$MANIFEST"; then
+            echo "::warning::manifest 中出现不希望出现的包，请确认上述内容"
+          else
+            echo "OK: manifest 无 zmesh/USB/PON/DNSMASQ/odhcp/firewall/nftables/WireGuard/PPP"
+          fi
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-sk-d847n-ap-minimal-${{ steps.src.outputs.sha }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 14
