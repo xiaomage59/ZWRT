@@ -181,8 +181,18 @@ jobs:
       - name: Write minimal config (SK-D847N AP, zmesh only)
         working-directory: zwrt
         run: |
+          set +e
           rm -f .config
           rm -rf tmp
+
+          dump_defconfig_err() {
+            echo "===== defconfig failed: showing tmp/.config-target.in context ====="
+            for ln in 351506 351507 351508 351509 351510 351511 351512 358972 358973 358974 358975 358976 358977 358978 358979 358980 358981 358982 358983 358984; do
+              echo "----- line $ln -----"
+              sed -n "$((ln-3)),$((ln+3))p" tmp/.config-target.in 2>/dev/null || true
+            done
+            echo "===== end context ====="
+          }
 
           # 第 1 步：仅目标机型，确认基础 defconfig 正常
           cat > .config <<'EOF'
@@ -190,7 +200,10 @@ jobs:
           CONFIG_TARGET_zte_zx279133=y
           CONFIG_TARGET_zte_zx279133_DEVICE_skyworth_sk-d847n=y
           EOF
-          make defconfig
+          if ! make defconfig; then
+            dump_defconfig_err
+            exit 1
+          fi
 
           # 第 2 步：加入 LuCI + zmesh
           cat >> .config <<'EOF'
@@ -198,7 +211,10 @@ jobs:
           CONFIG_PACKAGE_luci-app-zmesh=y
           # CONFIG_PACKAGE_luci-ssl is not set
           EOF
-          make defconfig
+          if ! make defconfig; then
+            dump_defconfig_err
+            exit 1
+          fi
 
           # 第 3 步：包级精简（不动内核总开关）
           cat >> .config <<'EOF'
@@ -244,7 +260,12 @@ jobs:
           # CONFIG_PACKAGE_luci-app-sqm is not set
           EOF
 
-          make defconfig
+          if ! make defconfig; then
+            dump_defconfig_err
+            exit 1
+          fi
+
+          set -e
 
           for p in CONFIG_TARGET_zte_zx279133_DEVICE_skyworth_sk-d847n CONFIG_PACKAGE_luci-app-zmesh; do
             if grep -q "^${p}=y" .config; then
