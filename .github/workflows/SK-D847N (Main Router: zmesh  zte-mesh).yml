@@ -1,4 +1,4 @@
-name: "Build ZWRT SK-D847N (Main Router: zmesh  zte-mesh)"
+name: "Build ZWRT SK-D847N (Main Router: zmesh / zte-mesh)"
 
 on:
   workflow_dispatch:
@@ -298,10 +298,10 @@ jobs:
           echo "===== manifest ($VARIANT) ====="
           cat "$MANIFEST"
           if [ "$VARIANT" = "zmesh" ]; then
-            MUST='luci-app-zmesh luci-i18n-zmesh-zh-cn zmeshd zmesh-ctl dnsmasq firewall4'
+            MUST='luci-app-zmesh luci-i18n-zmesh-zh-cn zmeshd zmesh-ctl dnsmasq-full firewall4'
             MUSTNOT='zte-mesh luci-app-zte-mesh'
           else
-            MUST='zte-mesh luci-app-zte-mesh luci-i18n-zte-mesh-zh-cn ip-full kmod-veth kmod-sched-core dnsmasq firewall4'
+            MUST='zte-mesh luci-app-zte-mesh luci-i18n-zte-mesh-zh-cn ip-full kmod-veth kmod-sched-core dnsmasq-full firewall4'
             MUSTNOT='zmeshd zmesh-ctl luci-app-zmesh'
           fi
           for p in $MUST; do
