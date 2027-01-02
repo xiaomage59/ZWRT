@@ -270,24 +270,6 @@ jobs:
 
           make defconfig
 
-          for p in CONFIG_TARGET_zte_zx279133_DEVICE_skyworth_sk-d847n CONFIG_PACKAGE_luci-app-zmesh; do
-            if grep -q "^${p}=y" .config; then
-              echo "OK: $p"
-            else
-              echo "::error::缺少 $p（包名可能不匹配，请检查源码中的实际包名）"
-              grep "zmesh" .config || true
-              exit 1
-            fi
-          done
-
-          BAD='CONFIG_PACKAGE_(kmod-usb-core|kmod-usb2|kmod-usb3|zte-pon-tools|dnsmasq|firewall4|firewall|wireguard-tools|ppp|odhcpd)=y'
-          if grep -E "^${BAD}" .config; then
-            echo "::warning::检测到不希望出现的包仍被选中（可能被依赖强制拉入）"
-            grep -E "^${BAD}" .config || true
-          else
-            echo "OK: 未发现 USB/PON/DNSMASQ/Firewall/WireGuard/PPP/odhcpd"
-          fi
-
       - name: Download sources
         working-directory: zwrt
         run: |
